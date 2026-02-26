@@ -1,0 +1,530 @@
+# Backend Namespace
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: backend-namespace
+
+---
+# Frontend Namespace
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: frontend-namespace
+
+---
+#Backend Resource Quota
+
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: backend-rq
+  namespace: backend-namespace
+spec:
+  hard:
+    pods: "30"
+    requests.cpu: "3"
+    limits.cpu: "6"
+    limits.memory: 4Gi
+    requests.memory: 2Gi
+
+---
+# Frontend Resource Quota
+
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: frontend-rq
+  namespace: frontend-namespace
+spec:
+  hard:
+    pods: "30"
+    requests.cpu: "3"
+    requests.memory: "1Gi"
+    limits.cpu: "6"
+    limits.memory: "2Gi"
+
+---
+# Database Secret
+
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-credentials
+  namespace: backend-namespace
+type: Opaque
+stringData:
+  POSTGRES_DB: mydb
+  POSTGRES_USER: myuser
+  POSTGRES_PASSWORD: mypass
+
+---
+# Backend ConfigMap
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+  namespace: backend-namespace
+data:
+  SPRING_DATASOURCE_URL: jdbc:postgresql://database-service:5432/mydb
+
+---
+# Persistent Volume Claim
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pg-volume-claim
+  namespace: backend-namespace
+spec:
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+  accessModes: ["ReadWriteOnce"]
+
+---
+# Database Deployment
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: database-deployment
+  namespace: backend-namespace
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  replicas: 1
+  selector:
+    matchLabels:
+      app: database
+  template:
+    metadata:
+      name: database-pod
+      labels:
+        app: database
+    spec:
+      initContainers:
+        - name: fix-perms
+          image: busybox:1.36
+          command:
+            [
+              "sh",
+              "-c",
+              "mkdir -p /var/lib/postgresql/data/pgdata && chown -R 999:999 /var/lib/postgresql/data",
+            ]
+          volumeMounts:
+            - name: my-pvc
+              mountPath: /var/lib/postgresql/data
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+      containers:
+        - name: postgres
+          image: postgres:16
+          envFrom:
+            - secretRef:
+                name: db-credentials
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: my-pvc
+              mountPath: /var/lib/postgresql/data
+          ports:
+            - containerPort: 5432
+          resources:
+            limits:
+              memory: 300Mi
+              cpu: 100m
+            requests:
+              memory: 200Mi
+              cpu: 50m
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - myuser
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - myuser
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          startupProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - myuser
+            failureThreshold: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+      volumes:
+        - name: my-pvc
+          persistentVolumeClaim:
+            claimName: pg-volume-claim
+      tolerations:
+        - key: "workload"
+          operator: "Equal"
+          value: "restricted"
+          effect: "NoSchedule"
+
+---
+# Database Service
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: database-service
+  namespace: backend-namespace
+spec:
+  selector:
+    app: database
+  ports:
+    - protocol: TCP
+      port: 5432
+      targetPort: 5432
+  type: ClusterIP
+
+---
+# Backend Deployment
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-deployment
+  namespace: backend-namespace
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  replicas: 4
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      name: backend-pod
+      labels:
+        app: backend
+    spec:
+      nodeSelector:
+        role: master
+      containers:
+        - name: backend-service
+          image: thapeloseema/capitec-user-service:backend-v1.70
+          ports:
+            - containerPort: 8080
+          env:
+            - name: SPRING_DATASOURCE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: SPRING_DATASOURCE_URL
+            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: POSTGRES_USER
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: POSTGRES_PASSWORD
+          livenessProbe:
+            httpGet:
+              path: /users
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+            successThreshold: 1
+          readinessProbe:
+            httpGet:
+              path: /users
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+            successThreshold: 1
+          startupProbe:
+            httpGet:
+              path: /users
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            limits:
+              memory: 200Mi
+              cpu: 50m
+            requests:
+              memory: 50Mi
+              cpu: 15m
+      tolerations:
+        - key: "workload"
+          operator: "Equal"
+          value: "restricted"
+          effect: "NoSchedule"
+---
+# Backend Service
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-service
+  namespace: backend-namespace
+spec:
+  selector:
+    app: backend
+  ports:
+    - protocol: TCP
+      port: 8080
+      targetPort: 8080
+  type: ClusterIP
+
+---
+# Frontend Deployment
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend-deployment
+  namespace: frontend-namespace
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  replicas: 3
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      name: frontend-pod
+      labels:
+        app: frontend
+    spec:
+      nodeSelector:
+        role: master
+      containers:
+        - name: frontend-service
+          image: thapeloseema/capitec-user-service:frontend-arm64v1.0.6
+          ports:
+            - containerPort: 80
+          resources:
+            limits:
+              memory: 200Mi
+              cpu: 50m
+            requests:
+              memory: 50Mi
+              cpu: 15m
+          env:
+            - name: ROOT_URL
+              value: "/api"
+            - name: BACKEND_URL
+              value: "http://backend-service.backend-namespace:8080"
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          startupProbe:
+            httpGet:
+              path: /
+              port: 80
+            failureThreshold: 30
+            periodSeconds: 5
+            timeoutSeconds: 2
+      tolerations:
+        - key: "workload"
+          operator: "Equal"
+          value: "restricted"
+          effect: "NoSchedule"
+
+---
+# Frontend Service
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend-service
+  namespace: frontend-namespace
+spec:
+  selector:
+    app: frontend
+  ports:
+    - port: 80
+      targetPort: 80
+  type: ClusterIP
+
+---
+# Frontend Ingress
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: frontend-ingress
+  namespace: frontend-namespace
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend-service
+                port:
+                  number: 80
+
+---
+# Backend Egress
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-egress-to-backend
+  namespace: frontend-namespace
+spec:
+  podSelector:
+    matchLabels:
+      app: frontend
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: backend-namespace
+          podSelector:
+            matchLabels:
+              app: backend
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+---
+# Frontend Ingress
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend-ingress-allow-frontend
+  namespace: backend-namespace
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: frontend-namespace
+
+          podSelector:
+            matchLabels:
+              app: frontend
+      ports:
+        - protocol: TCP
+          port: 8080
+
+---
+# Backend autoscaler
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: backend-hpa
+  namespace: backend-namespace
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: backend-deployment
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+
+---
+#Frontend autoscaler
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: frontend-hpa
+  namespace: frontend-namespace
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: frontend-deployment
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
